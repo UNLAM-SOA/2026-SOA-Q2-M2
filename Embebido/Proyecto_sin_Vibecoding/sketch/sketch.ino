@@ -771,6 +771,7 @@ void maquinaEstados() {
     default:
       registrarEstadoInesperado();
       if (mensaje.id[0]) confirmarComando(mensaje, "rejected", "invalid_state");
+      actualizarInstantanea();
       break;
   }
 }
