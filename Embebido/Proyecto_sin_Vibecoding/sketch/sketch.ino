@@ -90,7 +90,7 @@ enum Estado { DISPONIBLE, ACTIVO, DESHABILITADO, ENFRIAMIENTO };
 enum Evento { AUTORIZACION, FINALIZAR_USO, RECARGAR, CREDITO_AGOTADO, TIMEOUT_SIN_USO,
               DESHABILITADO_MANUAL, HABILITADO_MANUAL, TEMPERATURA_ALTA, TEMPERATURA_NORMAL,
               TEMPERATURA_CRITICA, ACTUALIZAR_DISPLAY, CONTINUE, AJUSTAR_PWM,
-              SIMULAR_TEMPERATURA, USAR_SENSOR_TEMPERATURA };
+              SIMULAR_TEMPERATURA, USAR_SENSOR_TEMPERATURA, ENVIAR_TELEMETRIA };
 enum ZonaTemperatura { ZONA_DESCONOCIDA, ZONA_NORMAL, ZONA_INTERMEDIA, ZONA_ALTA, ZONA_CRITICA };
 struct Mensaje {
   Evento evento;
@@ -173,7 +173,7 @@ void tareaRed(void *);
 const char *NOMBRE_ESTADO[] = { "DISPONIBLE", "ACTIVO", "DESHABILITADO", "ENFRIAMIENTO" };
 const char *NOMBRE_EVENTO[] = { "AUTORIZACION", "FINALIZAR_USO", "RECARGAR", "CREDITO_AGOTADO", "TIMEOUT_SIN_USO",
   "DESHABILITADO_MANUAL", "HABILITADO_MANUAL", "TEMPERATURA_ALTA", "TEMPERATURA_NORMAL", "TEMPERATURA_CRITICA",
-  "ACTUALIZAR_DISPLAY", "CONTINUE", "AJUSTAR_PWM", "SIMULAR_TEMPERATURA", "USAR_SENSOR_TEMPERATURA" };
+  "ACTUALIZAR_DISPLAY", "CONTINUE", "AJUSTAR_PWM", "SIMULAR_TEMPERATURA", "USAR_SENSOR_TEMPERATURA", "ENVIAR_TELEMETRIA" };
 // Abreviaturas para que entren en las 16 columnas del LCD.
 const char *NOMBRE_ESTADO_LCD[] = { "DISP", "ACT", "DESH", "ENFR" };
 // Color del backlight por estado, en el orden del enum Estado.
@@ -426,6 +426,15 @@ bool detectarRefrescoDisplay(unsigned long ahora) {
   return true;
 }
 
+bool detectarEnviarTelemetria(unsigned long ahora) {
+  if (ahora - ultimaTelemetria < PERIODO_TELEMETRIA_MS) {
+    return false;
+  }
+  ultimaTelemetria = ahora;
+  return true;
+}
+
+
 Mensaje obtenerEvento() {
   const unsigned long ahora = millis();
   Mensaje mensaje;
@@ -448,6 +457,9 @@ Mensaje obtenerEvento() {
   if (detectarRefrescoDisplay(ahora)) {
     return { ACTUALIZAR_DISPLAY, 0.0f };
   }
+  if (detectarEnviarTelemetria(ahora)) {
+    return { ENVIAR_TELEMETRIA, 0.0f };
+  }
   return { CONTINUE, 0.0f };
 }
 
@@ -459,17 +471,20 @@ void procesarAjustarPwm(const Mensaje &mensaje) {
   Serial.printf("Carga configurada: %d %% (PWM real: %lu/255).\n",
                 porcentajeCarga, (unsigned long)ledcRead(PIN_PWM_CARGA));
   if (mensaje.id[0]) confirmarComando(mensaje, "applied", "ok");
+  actualizarInstantanea();
 }
 
 void procesarSimularTemperatura(float temperaturaSimulada) {
   simularTemperatura = true;
   temperaturaSimuladaC = temperaturaSimulada;
   actualizarConfiguracionTemperatura("simulada");
+  actualizarInstantanea();
 }
 
 void procesarUsarSensorTemperatura() {
   simularTemperatura = false;
   actualizarConfiguracionTemperatura("del sensor");
+  actualizarInstantanea();
 }
 
 void actualizarConfiguracionTemperatura(const char *descripcion) {
@@ -483,14 +498,17 @@ void actualizarConfiguracionTemperatura(const char *descripcion) {
 void procesarRecarga(const Mensaje &mensaje) {
   if (mensaje.id[0] && !isfinite(saldoWh + mensaje.creditoWh)) {
     confirmarComando(mensaje, "rejected", "invalid_format");
+    actualizarInstantanea();
     return;
   }
   recargar(mensaje.creditoWh);
+  actualizarInstantanea();
   if (mensaje.id[0]) confirmarComando(mensaje, "applied", "ok");
 }
 
 void procesarActualizacionDisplay() {
   actualizarDisplay();
+  actualizarInstantanea();
 }
 
 void procesarAutorizacion(const Mensaje &mensaje) {
@@ -499,10 +517,12 @@ void procesarAutorizacion(const Mensaje &mensaje) {
     cambiarEstado(ACTIVO, mensaje.evento);
     if (mensaje.id[0]) confirmarComando(mensaje, "applied", "ok");
     encolarNotificacion(mensaje, anterior);
+    actualizarInstantanea();
     return;
   }
   Serial.println("Saldo insuficiente: recargue con 'c <Wh>'.");
   if (mensaje.id[0]) confirmarComando(mensaje, "rejected", "no_credit");
+  actualizarInstantanea();
 }
 
 void procesarEstadoDisponible(const Mensaje &mensaje) {
@@ -510,12 +530,14 @@ void procesarEstadoDisponible(const Mensaje &mensaje) {
   cambiarEstado(DISPONIBLE, mensaje.evento);
   if (mensaje.id[0]) confirmarComando(mensaje, "applied", "ok");
   encolarNotificacion(mensaje, anterior);
+  actualizarInstantanea();
 }
 
 void procesarEstadoActivo(const Mensaje &mensaje) {
   const Estado anterior = estadoActual;
   cambiarEstado(ACTIVO, mensaje.evento);
   encolarNotificacion(mensaje, anterior);
+  actualizarInstantanea();
 }
 
 void procesarEstadoDeshabilitado(const Mensaje &mensaje) {
@@ -523,12 +545,20 @@ void procesarEstadoDeshabilitado(const Mensaje &mensaje) {
   cambiarEstado(DESHABILITADO, mensaje.evento);
   if (mensaje.id[0]) confirmarComando(mensaje, "applied", "ok");
   encolarNotificacion(mensaje, anterior);
+  actualizarInstantanea();
 }
 
 void procesarEstadoEnfriamiento(const Mensaje &mensaje) {
   const Estado anterior = estadoActual;
   cambiarEstado(ENFRIAMIENTO, mensaje.evento);
   encolarNotificacion(mensaje, anterior);
+  actualizarInstantanea();
+}
+
+void procesarEnviarTelemetria() {
+  const Instantanea datos = tomarInstantanea();
+  xQueueOverwrite(colaTelemetria, &datos);
+  actualizarInstantanea();
 }
 
 void registrarEstadoInesperado() {
@@ -546,6 +576,7 @@ void maquinaEstados() {
         case CONTINUE:
           apagarCarga();
           apagarCooler();
+          actualizarInstantanea();
           break;
         case AJUSTAR_PWM:
           procesarAjustarPwm(mensaje);
@@ -570,12 +601,17 @@ void maquinaEstados() {
         case TEMPERATURA_NORMAL:
         case TEMPERATURA_CRITICA:
           encolarNotificacion(mensaje, estadoAntes);
+          actualizarInstantanea();
           break;
         case ACTUALIZAR_DISPLAY:
           procesarActualizacionDisplay();
           break;
+        case ENVIAR_TELEMETRIA:
+          procesarEnviarTelemetria();
+          break;
         default:
           if (mensaje.id[0]) confirmarComando(mensaje, "rejected", "invalid_state");
+          actualizarInstantanea();
           break;
       }
       break;
@@ -586,6 +622,7 @@ void maquinaEstados() {
           encenderCarga();
           apagarCooler();
           descontarSaldo();
+          actualizarInstantanea();
           break;
         case AJUSTAR_PWM:
           procesarAjustarPwm(mensaje);
@@ -616,6 +653,7 @@ void maquinaEstados() {
           break;
         case TEMPERATURA_NORMAL:
           encolarNotificacion(mensaje, estadoAntes);
+          actualizarInstantanea();
           break;
         case TEMPERATURA_CRITICA:
           procesarEstadoDeshabilitado(mensaje);
@@ -623,8 +661,12 @@ void maquinaEstados() {
         case ACTUALIZAR_DISPLAY:
           procesarActualizacionDisplay();
           break;
+        case ENVIAR_TELEMETRIA:
+          procesarEnviarTelemetria();
+          break;
         default:
           if (mensaje.id[0]) confirmarComando(mensaje, "rejected", "invalid_state");
+          actualizarInstantanea();
           break;
       }
       break;
@@ -634,6 +676,7 @@ void maquinaEstados() {
         case CONTINUE:
           apagarCarga();
           apagarCooler();
+          actualizarInstantanea();
           break;
         case AJUSTAR_PWM:
           procesarAjustarPwm(mensaje);
@@ -655,12 +698,17 @@ void maquinaEstados() {
         case TEMPERATURA_NORMAL:
         case TEMPERATURA_CRITICA:
           encolarNotificacion(mensaje, estadoAntes);
+          actualizarInstantanea();
           break;
         case ACTUALIZAR_DISPLAY:
           procesarActualizacionDisplay();
           break;
+        case ENVIAR_TELEMETRIA:
+          procesarEnviarTelemetria();
+          break;
         default:
           if (mensaje.id[0]) confirmarComando(mensaje, "rejected", "invalid_state");
+          actualizarInstantanea();
           break;
       }
       break;
@@ -671,6 +719,7 @@ void maquinaEstados() {
           encenderCarga();
           regularCooler();
           descontarSaldo();
+          actualizarInstantanea();
           break;
         case AJUSTAR_PWM:
           procesarAjustarPwm(mensaje);
@@ -698,6 +747,7 @@ void maquinaEstados() {
           break;
         case TEMPERATURA_ALTA:
           encolarNotificacion(mensaje, estadoAntes);
+          actualizarInstantanea();
           break;
         case TEMPERATURA_NORMAL:
           procesarEstadoActivo(mensaje);
@@ -708,8 +758,12 @@ void maquinaEstados() {
         case ACTUALIZAR_DISPLAY:
           procesarActualizacionDisplay();
           break;
+        case ENVIAR_TELEMETRIA:
+          procesarEnviarTelemetria();
+          break;
         default:
           if (mensaje.id[0]) confirmarComando(mensaje, "rejected", "invalid_state");
+          actualizarInstantanea();
           break;
       }
       break;
@@ -852,7 +906,6 @@ void tareaFSM(void *) {
 
   for (;;) {
     maquinaEstados();
-    actualizarInstantanea();
     vTaskDelayUntil(&ultimaEjecucion, pdMS_TO_TICKS(PERIODO_FSM_MS));
   }
 }
@@ -1148,10 +1201,6 @@ Instantanea tomarInstantanea() {
 void actualizarInstantanea() {
   const Instantanea datos = tomarInstantanea();
   xQueueOverwrite(colaInstantanea, &datos);
-  if (millis() - ultimaTelemetria >= PERIODO_TELEMETRIA_MS) {
-    ultimaTelemetria = millis();
-    xQueueOverwrite(colaTelemetria, &datos);
-  }
 }
 
 void enviarPublicacion(const Publicacion &p) {
@@ -1189,6 +1238,7 @@ bool responderDuplicado(const Mensaje &mensaje) {
         const Instantanea datos = tomarInstantanea();
         xQueueOverwrite(colaTelemetria, &datos);
       }
+      actualizarInstantanea();
       return true;
     }
   }
