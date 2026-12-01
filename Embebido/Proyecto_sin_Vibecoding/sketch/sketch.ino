@@ -52,8 +52,15 @@ constexpr int PORCENTAJE_CARGA_MINIMO = 0, PORCENTAJE_CARGA_MAXIMO = 100;
 
 // ******************** Temporizacion ********************//
 constexpr unsigned long PERIODO_FSM_MS = 50, PERIODO_DISPLAY_MS = 500, PERIODO_SERIAL_MS = 20;
+constexpr unsigned long PERIODO_CORRIENTE_MS = 50, PERIODO_TEMPERATURA_MS = 200;
 constexpr unsigned long TIMEOUT_SIN_USO_MS = 10000;
 constexpr unsigned long PERIODO_TELEMETRIA_MS = 1000;
+
+// ******************** Sincronizacion ********************//
+SemaphoreHandle_t mutexCorriente;
+SemaphoreHandle_t mutexTemperatura;
+SemaphoreHandle_t mutexTemperaturaSimulada;
+SemaphoreHandle_t mutexConfSimulacion;
 
 // ******************** LCD ********************//
 constexpr byte LCD_COLUMNAS = 16, LCD_FILAS = 2;
@@ -70,7 +77,9 @@ constexpr byte LARGO_COLA_INSTANTANEA = 1; // Guarda solo el ultimo dato (se usa
 constexpr byte LARGO_COLA_PUBLICACIONES = 32;
 constexpr TickType_t ESPERA_COLA_SIN_BLOQUEO_TICKS = 0;
 constexpr uint32_t TAMANO_PILA_TAREA_SERIAL = 3072, TAMANO_PILA_TAREA_FSM = 4096, TAMANO_PILA_TAREA_RED = 8192;
+constexpr uint32_t TAMANO_PILA_TAREA_CORRIENTE = 3072, TAMANO_PILA_TAREA_TEMPERATURA = 3072;
 constexpr UBaseType_t PRIORIDAD_TAREA_SERIAL = 1, PRIORIDAD_TAREA_FSM = 2, PRIORIDAD_TAREA_RED = 1;
+constexpr UBaseType_t PRIORIDAD_TAREA_CORRIENTE = 1, PRIORIDAD_TAREA_TEMPERATURA = 1;
 
 // ******************** Red WiFi / MQTT ********************//
 constexpr size_t LARGO_MAXIMO_ID = 40;              // Caracteres del id de un comando (+1 en los arrays por el '\0').
@@ -227,12 +236,14 @@ void aplicarColorEstado() {
 
 void actualizarDisplay() {
   char linea[TAMANO_BUFFER_LCD];
+  float corriente = obtenerCorrienteSincronizado();
+  float temperatura = obtenerTemperaturaSincronizado();
 
   snprintf(linea, sizeof(linea), "%-4s %6.1fWh", NOMBRE_ESTADO_LCD[estadoActual], saldoWh);
   lcd.setCursor(LCD_COLUMNA_INICIAL, LCD_FILA_ESTADO);
   lcd.print(linea);
 
-  snprintf(linea, sizeof(linea), "I:%3.1fA T:%4.1f", corrienteA, temperaturaC);
+  snprintf(linea, sizeof(linea), "I:%3.1fA T:%4.1f", corriente, temperatura);
   lcd.setCursor(LCD_COLUMNA_INICIAL, LCD_FILA_MEDICIONES);
   lcd.print(linea);
 }
@@ -263,12 +274,13 @@ void descontarSaldo() {
   const unsigned long ahora = millis();
   const unsigned long transcurridoMs = ahora - ultimaMedicionCreditoMs;
   ultimaMedicionCreditoMs = ahora;
+  float corriente = obtenerCorrienteSincronizado();
 
-  if (corrienteA <= CORRIENTE_MINIMA_A) {
+  if (corriente <= CORRIENTE_MINIMA_A) {
     return;
   }
 
-  const float consumoWh = TENSION_NOMINAL_CARGA_V * corrienteA * (transcurridoMs / MILISEGUNDOS_POR_HORA) * FACTOR_ACELERACION;
+  const float consumoWh = TENSION_NOMINAL_CARGA_V * corriente * (transcurridoMs / MILISEGUNDOS_POR_HORA) * FACTOR_ACELERACION;
   if (consumoWh >= saldoWh) {
     saldoWh = 0.0f;
     Serial.println("Credito agotado automaticamente; carga desactivada.");
@@ -324,7 +336,6 @@ void calibrarCorriente() {
 }
 
 float leerTemperatura() {
-  if (simularTemperatura) return temperaturaSimuladaC;
   long sumaTemperatura = 0;
   for (int i = 0; i < MUESTRAS_PROMEDIO_TEMPERATURA; ++i) sumaTemperatura += analogRead(PIN_TEMPERATURA);
   return convertirTemperatura(sumaTemperatura / MUESTRAS_PROMEDIO_TEMPERATURA);
@@ -353,9 +364,69 @@ float leerCorriente() {
   return fmaxf(0.0f, (promedioMv - offsetMv) / SENS_MV_A - compensacion);
 }
 
-void leerSensores() {
-  temperaturaC = leerTemperatura();
-  corrienteA = leerCorriente();
+// Correccion Metodos sincronizados de lectura y escritura de variables
+void actualizarCorrienteSincronizado(float corriente) {
+  if (xSemaphoreTake(mutexCorriente, portMAX_DELAY) == pdTRUE) {
+    corrienteA = corriente;
+    xSemaphoreGive(mutexCorriente);
+  }
+}
+
+float obtenerCorrienteSincronizado() {
+  float valor = 0.0f;
+  if (xSemaphoreTake(mutexCorriente, portMAX_DELAY) == pdTRUE) {
+    valor = corrienteA;
+    xSemaphoreGive(mutexCorriente);
+  }
+  return valor;
+}
+
+void actualizarTemperaturaSincronizado(float temperatura) {
+  if (xSemaphoreTake(mutexTemperatura, portMAX_DELAY) == pdTRUE) {
+    temperaturaC = temperatura;
+    xSemaphoreGive(mutexTemperatura);
+  }
+}
+
+float obtenerTemperaturaSincronizado() {
+  float valor = 0.0f;
+  if (xSemaphoreTake(mutexTemperatura, portMAX_DELAY) == pdTRUE) {
+    valor = temperaturaC;
+    xSemaphoreGive(mutexTemperatura);
+  }
+  return valor;
+}
+
+void actualizarTemperaturaSimuladaSincronizado(float temperaturaSimulada) {
+  if (xSemaphoreTake(mutexTemperaturaSimulada, portMAX_DELAY) == pdTRUE) {
+    temperaturaSimuladaC = temperaturaSimulada;
+    xSemaphoreGive(mutexTemperaturaSimulada);
+  }
+}
+
+float obtenerTemperaturaSimuladaSincronizado() {
+  float valor = 0.0f;
+  if (xSemaphoreTake(mutexTemperaturaSimulada, portMAX_DELAY) == pdTRUE) {
+    valor = temperaturaSimuladaC;
+    xSemaphoreGive(mutexTemperaturaSimulada);
+  }
+  return valor;
+}
+
+void actualizarConfiguracionSimulacionSincronizado(bool confSimulacion) {
+  if (xSemaphoreTake(mutexConfSimulacion, portMAX_DELAY) == pdTRUE) {
+    simularTemperatura = confSimulacion;
+    xSemaphoreGive(mutexConfSimulacion);
+  }
+}
+
+bool obtenerConfiguracionSimulacionSincronizado() {
+  bool valor = false;
+  if (xSemaphoreTake(mutexConfSimulacion, portMAX_DELAY) == pdTRUE) {
+    valor = simularTemperatura;
+    xSemaphoreGive(mutexConfSimulacion);
+  }
+  return valor;
 }
 
 // Avisa una sola vez, cuando el saldo pasa de positivo a cero.
@@ -366,13 +437,14 @@ bool detectarCreditoAgotado() {
 }
 
 ZonaTemperatura calcularZonaTemperatura() {
-  if (temperaturaC >= TEMP_CRITICA_C) {
+  float temperatura = obtenerTemperaturaSincronizado();
+  if (temperatura >= TEMP_CRITICA_C) {
     return ZONA_CRITICA;
   }
-  if (temperaturaC >= TEMP_ALTA_C) {
+  if (temperatura >= TEMP_ALTA_C) {
     return ZONA_ALTA;
   }
-  if (temperaturaC <= TEMP_NORMAL_C) {
+  if (temperatura <= TEMP_NORMAL_C) {
     return ZONA_NORMAL;
   }
   return ZONA_INTERMEDIA;
@@ -403,7 +475,8 @@ bool detectarCambioTemperatura(Evento &evento) {
 
 // Avisa cada vez que se acumulan 10 s seguidos con corriente baja.
 bool detectarTimeoutSinUso(unsigned long ahora) {
-  if (corrienteA > CORRIENTE_MINIMA_A) {
+  float corriente = obtenerCorrienteSincronizado();
+  if (corriente > CORRIENTE_MINIMA_A) {
     inicioSinUsoMs = 0;
     return false;
   }
@@ -440,8 +513,6 @@ Mensaje obtenerEvento() {
   Mensaje mensaje;
   Evento eventoTemperatura;
 
-  leerSensores();
-
   if (detectarCreditoAgotado()) {
     return { CREDITO_AGOTADO, 0.0f };
   }
@@ -474,22 +545,24 @@ void procesarAjustarPwm(const Mensaje &mensaje) {
   actualizarInstantanea();
 }
 
+// Correccion. Metodos de simulacion ahora estan sincronizados
 void procesarSimularTemperatura(float temperaturaSimulada) {
-  simularTemperatura = true;
-  temperaturaSimuladaC = temperaturaSimulada;
+  actualizarConfiguracionSimulacionSincronizado(true);
+  actualizarTemperaturaSimuladaSincronizado(temperaturaSimulada);
+  actualizarTemperaturaSincronizado(temperaturaSimulada);
   actualizarConfiguracionTemperatura("simulada");
   actualizarInstantanea();
 }
 
 void procesarUsarSensorTemperatura() {
-  simularTemperatura = false;
+  actualizarConfiguracionSimulacionSincronizado(false);
   actualizarConfiguracionTemperatura("del sensor");
   actualizarInstantanea();
 }
 
 void actualizarConfiguracionTemperatura(const char *descripcion) {
-  temperaturaC = leerTemperatura();
-  Serial.printf("Temperatura %s: %.1f C.\n", descripcion, temperaturaC);
+  float temp = obtenerTemperaturaSincronizado();
+  Serial.printf("Temperatura %s: %.1f C.\n", descripcion, temp);
   actualizarDisplay();
   const Instantanea datos = tomarInstantanea();
   xQueueOverwrite(colaTelemetria, &datos);
@@ -911,6 +984,29 @@ void tareaFSM(void *) {
   }
 }
 
+// Nuevas tareas para los sensores
+void tareaCorriente(void *) {
+  for (;;) {
+    const float medicion = leerCorriente();
+    actualizarCorrienteSincronizado(medicion);
+    vTaskDelay(pdMS_TO_TICKS(PERIODO_CORRIENTE_MS));
+  }
+}
+
+void tareaTemperatura(void *) {
+  for (;;) {
+    float valor = 0.0f;
+    if (obtenerConfiguracionSimulacionSincronizado()) {
+      valor = obtenerTemperaturaSimuladaSincronizado();
+    } else {
+      valor = leerTemperatura();
+    }
+    actualizarTemperaturaSincronizado(valor);
+    vTaskDelay(pdMS_TO_TICKS(PERIODO_TEMPERATURA_MS));
+  }
+}
+
+
 // ******************** Configuracion inicial del embebido ********************//
 
 void setup() {
@@ -929,12 +1025,25 @@ void setup() {
   apagarCarga();
   apagarCooler();
   calibrarCorriente();
-  leerSensores();
+
+  // Correccion reemplazo de leerSensores()
+  temperaturaC = leerTemperatura();
+  corrienteA = leerCorriente();
 
   Wire.begin(PIN_SDA_LCD, PIN_SCL_LCD);
   lcd.begin(LCD_COLUMNAS, LCD_FILAS);
   aplicarColorEstado();
   actualizarDisplay();
+
+  // Correcion Mutex para la sincronizacion de tareas
+  mutexCorriente = xSemaphoreCreateMutex();
+  configASSERT(mutexCorriente);
+  mutexTemperatura = xSemaphoreCreateMutex();
+  configASSERT(mutexTemperatura);
+  mutexTemperaturaSimulada = xSemaphoreCreateMutex();
+  configASSERT(mutexTemperaturaSimulada);
+  mutexConfSimulacion = xSemaphoreCreateMutex();
+  configASSERT(mutexConfSimulacion);
 
   ultimaMedicionCreditoMs = millis();
   colaEventos = xQueueCreate(LARGO_COLA_EVENTOS, sizeof(Mensaje));
@@ -950,6 +1059,10 @@ void setup() {
   xTaskCreate(tareaSerial, "Serial", TAMANO_PILA_TAREA_SERIAL, nullptr, PRIORIDAD_TAREA_SERIAL, nullptr);
   xTaskCreate(tareaFSM, "FSM", TAMANO_PILA_TAREA_FSM, nullptr, PRIORIDAD_TAREA_FSM, nullptr);
   xTaskCreate(tareaRed, "Red", TAMANO_PILA_TAREA_RED, nullptr, PRIORIDAD_TAREA_RED, nullptr);
+
+  // Correcion Creacion Tareas nuevas para la lectura de los sensores
+  xTaskCreate(tareaCorriente, "Corriente", TAMANO_PILA_TAREA_CORRIENTE, nullptr, PRIORIDAD_TAREA_CORRIENTE, nullptr);
+  xTaskCreate(tareaTemperatura, "Temperatura", TAMANO_PILA_TAREA_TEMPERATURA, nullptr, PRIORIDAD_TAREA_TEMPERATURA, nullptr);
 }
 
 void loop() {
@@ -1193,10 +1306,13 @@ void tareaRed(void *) {
 
 Instantanea tomarInstantanea() {
   const uint32_t pwmCarga = ledcRead(PIN_PWM_CARGA);
-  return {estadoActual, saldoWh, corrienteA, temperaturaC,
+  const float corriente = obtenerCorrienteSincronizado();
+  const float temperatura = obtenerTemperaturaSincronizado();
+  const bool tempSimulada = obtenerConfiguracionSimulacionSincronizado();
+  return {estadoActual, saldoWh, corriente, temperatura,
           pwmCarga > 0,
           digitalRead(PIN_RELE_REFRIGERACION) == RELE_ACTIVO ? 255U : 0U, millis(),
-          pwmCarga, porcentajeCarga, simularTemperatura};
+          pwmCarga, porcentajeCarga, tempSimulada};
 }
 
 void actualizarInstantanea() {

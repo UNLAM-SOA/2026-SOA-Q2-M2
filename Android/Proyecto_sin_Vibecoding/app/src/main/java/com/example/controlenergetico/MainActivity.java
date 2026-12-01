@@ -1,5 +1,7 @@
 package com.example.controlenergetico;
 
+import com.example.controlenergetico.clima.ClimaActivity;
+
 import android.Manifest;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -45,7 +47,7 @@ public class MainActivity extends AppCompatActivity {
             new ScanContract(), scanResult -> {
                 if (scanResult.getContents() != null) handleQrContent(scanResult.getContents());
             });
-    private Button scanQr, openPanel;
+    private Button scanQr, openPanel, openClima;
     private TextView connection, guide;
     // El panel se abre solo una vez por conexión: al volver con Atrás no se reabre.
     private boolean panelOpened;
@@ -60,6 +62,8 @@ public class MainActivity extends AppCompatActivity {
         guide = findViewById(R.id.guiaTxt);
         scanQr = findViewById(R.id.escanearQrBtn);
         openPanel = findViewById(R.id.abrirPanelBtn);
+        openClima = findViewById(R.id.abrirClimaBtn);
+        openClima.setOnClickListener(v -> openClima());
         scanQr.setOnClickListener(v -> scanQrWithPermission());
         openPanel.setOnClickListener(v -> openPanel());
         if (savedInstanceState == null) handleDeepLink(getIntent());
@@ -70,6 +74,11 @@ public class MainActivity extends AppCompatActivity {
             return insets;
         });
     }
+
+    private void openClima() {
+        startActivity(new Intent(this, ClimaActivity.class));
+    }
+
     @Override protected void onSaveInstanceState(@NonNull Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putBoolean(STATE_PANEL_OPENED, panelOpened);
