@@ -458,7 +458,7 @@ Mensaje obtenerEvento() {
     return { ACTUALIZAR_DISPLAY, 0.0f };
   }
   if (detectarEnviarTelemetria(ahora)) {
-    return { ENVIAR_TELEMETRIA, 0.0f };
+    return { ENVIAR_TELEMETRIA };
   }
   return { CONTINUE, 0.0f };
 }
